@@ -121,6 +121,31 @@ class JobManager:
             continuation=True,
             state=None,
         )
+        # _spawn has acquired the lease. Checkpoint before yielding to the job or
+        # returning 202, including when the global execution semaphore is full.
+        task = self._tasks[session_id]
+
+        def finish_unstarted(finished: asyncio.Task[None]) -> None:
+            # A task cancelled before its first await never enters _run's finally.
+            if self._tasks.get(session_id) is not finished:
+                return
+            try:
+                reason = "用户取消" if finished.cancelled() else "续聊任务未能启动"
+                self._mark_failed(session_id, reason)
+            finally:
+                self._tasks.pop(session_id, None)
+                self._owners.pop(session_id, None)
+                self._release(session_id, owner_id)
+
+        task.add_done_callback(finish_unstarted)
+        try:
+            queued = self.store.load_state(session_id)
+            queued.status = SessionStatus.RUNNING
+            queued.error = None
+            self.store.save_state(queued)
+        except Exception:
+            task.cancel()
+            raise
 
     def submit_resume(
         self,

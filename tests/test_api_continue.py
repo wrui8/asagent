@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+
+import pytest
 from api_helpers import (
     FakeRuntime,
     auth,
@@ -77,6 +80,76 @@ def test_continue_appends_round_to_same_session(api_client: TestClient) -> None:
 
     # 按轮增量记账：两轮各 ¥0.001，日成本不应因累计 state.cost 而重复计费
     assert abs(api_client.app.state.web.daily_cost(admin["id"]) - 0.002) < 1e-9
+
+
+@pytest.mark.parametrize("outcome", ["done", "cancel", "factory_failure"])
+def test_queued_followup_is_visible_before_runtime_starts(
+    api_client: TestClient, monkeypatch, outcome: str
+) -> None:
+    create_admin(api_client)
+    token = login(api_client, "root")
+    session_id = _new_session(api_client, token)
+    path = f"/api/sessions/{session_id}"
+    headers = auth(token)
+    previous = api_client.get(path, headers=headers).json()
+    history = api_client.get(path + "/messages", headers=headers).json()
+    gate = asyncio.Semaphore(0)
+    monkeypatch.setattr(api_client.app.state.jobs, "_sem", gate)
+    calls = _capture_runtime(api_client)
+    if outcome == "factory_failure":
+        def unavailable(*_args, **_kwargs):
+            raise RuntimeError("runtime unavailable")
+
+        monkeypatch.setattr(api_client.app.state.jobs, "runtime_factory", unavailable)
+    try:
+        accepted = api_client.post(path + "/continue", json={"input": "继续问"}, headers=headers)
+        assert accepted.status_code == 202
+        queued = api_client.get(path, headers=headers).json()
+        assert queued["status"] == "running"
+        assert queued["final_answer"] == previous["final_answer"]
+        assert api_client.get(path + "/messages", headers=headers).json() == history
+        assert not calls
+        if outcome == "cancel":
+            assert api_client.post(path + "/cancel", headers=headers).status_code == 200
+            wait_idle(api_client, session_id)
+            failed = api_client.get(path, headers=headers).json()
+            assert failed["status"] == "failed"
+            assert failed["final_answer"] == previous["final_answer"]
+            assert failed["error"] == "用户取消"
+            assert not calls
+    finally:
+        api_client.portal.call(gate.release)
+    if outcome == "done":
+        done = wait_status(api_client, token, session_id, expected="done")
+        assert done["final_answer"] == "完成：继续问"
+        assert len(calls) == 1
+    elif outcome == "factory_failure":
+        failed = wait_status(api_client, token, session_id, expected="failed")
+        assert "runtime unavailable" in failed["error"]
+        assert failed["final_answer"] == previous["final_answer"]
+
+
+def test_followup_cancelled_before_task_starts_releases_its_slot(api_client: TestClient) -> None:
+    create_admin(api_client)
+    token = login(api_client, "root")
+    session_id = _new_session(api_client, token)
+    jobs = api_client.app.state.jobs
+    state = api_client.app.state.store.load_state(session_id)
+    calls = _capture_runtime(api_client)
+
+    def submit_and_cancel() -> None:
+        jobs.submit_continue(
+            session_id=session_id, owner_id=state.owner_id, profile=state.profile,
+            user_input="继续问", max_steps=12, max_cost_cny=None,
+        )
+        assert jobs.cancel(session_id)
+
+    api_client.portal.call(submit_and_cancel)
+    failed = wait_status(api_client, token, session_id, expected="failed")
+    assert failed["error"] == "用户取消"
+    assert failed["final_answer"] == state.final_answer
+    assert not calls
+    assert jobs.running_for(state.owner_id) == 0
 
 
 def test_continue_requires_owner(api_client: TestClient) -> None:
