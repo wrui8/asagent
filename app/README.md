@@ -13,6 +13,7 @@ npx tsc --noEmit                   # 类型检查
 - 原生端 refresh token 存 SecureStore，Web 预览降级 localStorage
 - 本地 Web 预览需后端设置 `AS_ALLOWED_ORIGINS=http://localhost:8082`
 - iOS 和 Web 预览的页面入口在 `../web/src/App.tsx`。会话、对话、知识库和审计位于手机底栏。管理员点右上角账号菜单可以进入评测、MCP 与系统、用户与邀请码。Android 继续使用 `src/app/` 下的 React Native 页面。
+- 在 iOS 打开已完成的会话，在底部输入追问并点「发送」。每轮问答都保存在原会话里，从会话列表重新打开后可接着聊。需要审批时，先处理会话中的审批卡片。
 - `npm ci` 安装依赖时会构建共享控制台，Metro 启动时会重新打包。开发中修改 `web/src` 后，在 `app` 目录运行 `npm run console:build` 即可更新正在运行的移动预览。
 - 构建需 Node ≥ 22.13（Expo SDK 58 要求）
 

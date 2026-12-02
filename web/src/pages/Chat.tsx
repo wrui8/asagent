@@ -9,11 +9,12 @@ import {
   Send,
   Square,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   cancelSession,
+  continueSession,
   decideApproval,
   fetchApprovals,
   fetchArtifact,
@@ -48,9 +49,11 @@ function ChatSession({ id }: { id: string }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const toast = useUI((s) => s.toast);
-  const mobileSync = useMobileChat(id);
-
   const [draft, setDraft] = useState("");
+  const clearSentDraft = useCallback((input: string) => {
+    setDraft((current) => current.trim() === input ? "" : current);
+  }, []);
+  const mobileSync = useMobileChat(id, clearSentDraft);
   const [traceView, setTraceView] = useState<"tl" | "json">("tl");
   const [traceOpen, setTraceOpen] = useState(false);
   const [artifact, setArtifact] = useState<{ id: string; content: string } | null>(null);
@@ -152,6 +155,31 @@ function ChatSession({ id }: { id: string }) {
     onSettled: mobileSync.finishMutation,
   });
 
+  // 续聊：同一会话追加一轮，不新建会话
+  const continueChat = useMutation({
+    mutationFn: (text: string) => continueSession(id, { input: text }),
+    onSuccess: (_, text) => {
+      mobileSync.trackFollowup(text, true);
+      clearSentDraft(text);
+      toast("已发送，正在继续执行", "ok");
+      void queryClient.invalidateQueries({ queryKey: ["session", id] });
+      void queryClient.invalidateQueries({ queryKey: ["messages", id] });
+      void queryClient.invalidateQueries({ queryKey: ["events", id] });
+      void queryClient.invalidateQueries({ queryKey: ["approvals", id] });
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (error, text) => {
+      const status = (error as { status?: number }).status;
+      if (IS_MOBILE_HOST && (!status || status >= 500 || status === 408)) {
+        mobileSync.trackFollowup(text, false);
+        toast("未收到发送确认，正在核对会话记录", "warn");
+      } else {
+        toast(errorMessage(error), "err");
+      }
+    },
+    onSettled: mobileSync.finishMutation,
+  });
+
   const decide = useMutation({
     mutationFn: (vars: { callId: string; approved: boolean }) =>
       decideApproval(id, vars.callId, vars.approved, true),
@@ -183,11 +211,9 @@ function ChatSession({ id }: { id: string }) {
   }, [messagesQuery.data]);
 
   const finalAnswer = session?.final_answer?.trim() ?? "";
-  const lastAssistant = [...visibleMessages]
-    .reverse()
-    .find((message) => message.role === "assistant")?.content;
+  const lastMessage = visibleMessages[visibleMessages.length - 1];
   const showFinalCard =
-    finalAnswer.length > 0 && (lastAssistant ?? "").trim() !== finalAnswer;
+    finalAnswer.length > 0 && !(lastMessage?.role === "assistant" && lastMessage.content?.trim() === finalAnswer);
 
   const tokenTotal = useMemo(
     () =>
@@ -226,17 +252,38 @@ function ChatSession({ id }: { id: string }) {
     }
   };
 
+  // 本轮指标：FINAL 事件的 round_* 字段；旧会话没有该字段时不展示
+  const roundStat = useMemo(() => {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event.type === "user_input") return null;
+      if (event.type !== "final") continue;
+      const steps = event.payload?.round_steps;
+      const cost = event.payload?.round_cost;
+      if (typeof steps !== "number" && typeof cost !== "number") return null;
+      return {
+        steps: typeof steps === "number" ? steps : null,
+        cost: typeof cost === "number" ? cost : null,
+      };
+    }
+    return null;
+  }, [events]);
+
   const sendOrContinue = () => {
-    if (!session || session.status === "running" || session.status === "awaiting_approval") {
+    if (
+      !session ||
+      session.status === "running" ||
+      session.status === "awaiting_approval" ||
+      continueChat.isPending
+    ) {
       return;
     }
-    if (!draft.trim()) {
+    const text = draft.trim();
+    if (!text) {
       toast("先输入要继续追问的内容", "warn");
       return;
     }
-    navigate("/new", {
-      state: { input: draft.trim(), profile: session.profile },
-    });
+    if (mobileSync.beginMutation()) continueChat.mutate(text);
   };
 
   const copy = (text: string, message: string) => {
@@ -281,8 +328,10 @@ function ChatSession({ id }: { id: string }) {
   const awaiting = status === "awaiting_approval";
   const terminal = status === "done" || status === "failed";
   const mobileBusy = IS_MOBILE_HOST && (
-    cancel.isPending || resume.isPending || decide.isPending || mobileSync.checkingCallId !== null
+    cancel.isPending || resume.isPending || decide.isPending || continueChat.isPending ||
+    mobileSync.checkingFollowup || mobileSync.checkingCallId !== null
   );
+  const canCompose = terminal && !continueChat.isPending && !mobileBusy;
 
   return (
     <section className="page page-chat">
@@ -301,11 +350,11 @@ function ChatSession({ id }: { id: string }) {
             <h2>{session?.title || session?.final_answer || "会话详情"}</h2>
             {status ? <StatusBadge status={status} /> : null}
             <div className="chat-stats">
-              <span className="cost">
-                成本 <b>{fmtMoney(session?.cost)}</b>
+              <span className="cost" title="会话累计">
+                累计成本 <b>{fmtMoney(session?.cost)}</b>
               </span>
-              <span>
-                步数 <b>{fmtInt(session?.step)}</b>
+              <span title="会话累计">
+                累计步数 <b>{fmtInt(session?.step)}</b>
               </span>
               <span className="hide-sm">
                 tokens <b>{tokenTotal >= 1000 ? `${(tokenTotal / 1000).toFixed(1)}k` : fmtInt(tokenTotal)}</b>
@@ -373,6 +422,17 @@ function ChatSession({ id }: { id: string }) {
                 </div>
                 <div className="body">
                   <Markdown content={finalAnswer} />
+                  {roundStat ? (
+                    <div className="round-stat">
+                      <span>本轮</span>
+                      {roundStat.cost !== null ? (
+                        <b>{fmtMoney(roundStat.cost)}</b>
+                      ) : null}
+                      {roundStat.steps !== null ? (
+                        <b>{fmtInt(roundStat.steps)} 步</b>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -425,16 +485,21 @@ function ChatSession({ id }: { id: string }) {
                   terminal
                     ? draft
                       ? ""
-                      : "输入追问内容，发送后将创建新会话继续"
+                      : "继续追问当前会话…"
                     : running
-                      ? "任务运行中，可先停止任务再发起新会话"
+                      ? "任务运行中，可先停止任务再发起新追问"
                       : "等待审批结果后自动继续…"
                 }
                 value={draft}
+                aria-label="继续追问当前会话"
+                maxLength={8000}
                 onChange={(event) => setDraft(event.target.value)}
-                disabled={running || awaiting}
+                disabled={!canCompose}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !running && !awaiting) {
+                  if (
+                    event.key === "Enter" && !event.shiftKey && canCompose &&
+                    !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229
+                  ) {
                     event.preventDefault();
                     sendOrContinue();
                   }
@@ -446,7 +511,9 @@ function ChatSession({ id }: { id: string }) {
                     ? "存在待审批工具调用，处理后将自动 resume"
                     : running
                       ? "Enter 禁用 · 任务运行中"
-                      : "Enter 创建后续会话 · Shift+Enter 换行"}
+                      : continueChat.isPending
+                        ? "发送中…"
+                        : mobileSync.checkingFollowup ? "正在同步本轮追问…" : "Enter 发送 · Shift+Enter 换行"}
                 </span>
                 {running ? (
                   <button
@@ -475,11 +542,11 @@ function ChatSession({ id }: { id: string }) {
                     ) : null}
                     <button
                       className="btn btn-sm btn-primary"
-                      disabled={!draft.trim()}
+                      disabled={!draft.trim() || !canCompose}
                       onClick={sendOrContinue}
                     >
                       <Send size={13} />
-                      新建会话继续
+                      {continueChat.isPending ? "发送中…" : "发送"}
                     </button>
                   </>
                 )}

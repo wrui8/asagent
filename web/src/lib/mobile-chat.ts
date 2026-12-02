@@ -4,7 +4,7 @@ import { fetchApprovals, fetchEvents, fetchMessages, fetchSession } from "./api"
 import { errorMessage } from "./errors";
 import { mergeEvents } from "./events";
 import { IS_MOBILE_HOST } from "./mobile-host";
-import type { AgentEvent } from "./types";
+import type { AgentEvent, Session } from "./types";
 import { useUI } from "../stores/ui";
 
 interface DecisionAttempt {
@@ -12,12 +12,22 @@ interface DecisionAttempt {
   approved: boolean;
 }
 
-export function useMobileChat(id: string) {
+interface FollowupAttempt {
+  input: string;
+  accepted: boolean;
+  previous: Session;
+  afterSeq: number;
+  sawTerminalEvent?: boolean;
+}
+
+export function useMobileChat(id: string, clearSentDraft: (input: string) => void) {
   const queryClient = useQueryClient();
   const toast = useUI((state) => state.toast);
   const [syncError, setSyncError] = useState("");
   const [checkingCallId, setCheckingCallId] = useState<string | null>(null);
   const unconfirmed = useRef<DecisionAttempt | null>(null);
+  const followup = useRef<FollowupAttempt | null>(null);
+  const [checkingFollowup, setCheckingFollowup] = useState(false);
   const mutating = useRef(false);
   const polling = useRef<{ stop: () => void; start: () => void } | null>(null);
 
@@ -38,8 +48,9 @@ export function useMobileChat(id: string) {
       try {
         const previous = queryClient.getQueryData<AgentEvent[]>(eventsKey) ?? [];
         const cursor = previous[previous.length - 1]?.seq ?? 0;
-        const [session, approvals, messages, fresh] = await Promise.all([
-          fetchSession(id, signal),
+        // Read history after the snapshot so a fast final also has its latest user message.
+        const session = await fetchSession(id, signal);
+        const [approvals, messages, fresh] = await Promise.all([
           fetchApprovals(id, signal),
           fetchMessages(id, signal),
           fetchEvents(id, cursor, signal),
@@ -81,12 +92,47 @@ export function useMobileChat(id: string) {
           unconfirmed.current = null;
           setCheckingCallId(null);
         }
-        queryClient.setQueryData(["session", id], session);
-        queryClient.setQueryData(["approvals", id], visibleApprovals);
-        queryClient.setQueryData(["messages", id], messages);
-        queryClient.setQueryData(eventsKey, events);
+        const turn = followup.current;
+        let staleTerminal = false;
+        if (turn) {
+          const recorded = events.some((event) =>
+            event.seq > turn.afterSeq && event.type === "user_input" && event.payload.text === turn.input,
+          );
+          const previous = turn.previous;
+          const oldTerminal = terminal && session.status === previous.status &&
+            session.step === previous.step && session.updated_at === previous.updated_at &&
+            session.error === previous.error && session.final_answer === previous.final_answer;
+          // Older servers can acknowledge a queued turn while still returning the previous final.
+          staleTerminal = oldTerminal && !turn.sawTerminalEvent && (turn.accepted || recorded);
+          // Two identical failures can share the same second-resolution snapshot.
+          // Read once more after their terminal event before accepting that snapshot.
+          if (staleTerminal) {
+            turn.sawTerminalEvent = events.some((event) => event.seq > turn.afterSeq && (
+              event.type === "final" || event.type === "error" || event.type === "budget_exceeded" ||
+              (event.type === "guard_verdict" && event.payload.action === "block")
+            ));
+          }
+          const waiting = staleTerminal || (session.status === "running" && !turn.accepted && !recorded);
+          if (!waiting) {
+            if (!turn.accepted && recorded) {
+              clearSentDraft(turn.input);
+              toast("已核实追问已发送", "ok");
+            } else if (!turn.accepted) {
+              toast("未找到这条追问的发送记录，草稿已保留", "warn");
+            }
+            followup.current = null;
+            setCheckingFollowup(false);
+          }
+        }
+        // A stale final paired with the next user message would look like a second reply.
+        if (!staleTerminal) {
+          queryClient.setQueryData(["session", id], session);
+          queryClient.setQueryData(["approvals", id], visibleApprovals);
+          queryClient.setQueryData(["messages", id], messages);
+          queryClient.setQueryData(eventsKey, events);
+        }
         setSyncError("");
-        if (terminal) {
+        if (terminal && !staleTerminal) {
           void queryClient.invalidateQueries({ queryKey: ["sessions"] });
           return;
         }
@@ -126,11 +172,11 @@ export function useMobileChat(id: string) {
       window.removeEventListener("asagent:active", onActive);
       window.removeEventListener("asagent:inactive", onInactive);
     };
-  }, [id, queryClient, toast]);
+  }, [id, queryClient, toast, clearSentDraft]);
 
   const beginMutation = () => {
     if (!IS_MOBILE_HOST) return true;
-    if (mutating.current || unconfirmed.current) return false;
+    if (mutating.current || unconfirmed.current || followup.current) return false;
     mutating.current = true;
     polling.current?.stop();
     return true;
@@ -145,5 +191,16 @@ export function useMobileChat(id: string) {
     setCheckingCallId(attempt.callId);
   };
 
-  return { syncError, checkingCallId, beginMutation, finishMutation, verifyDecision, retry: () => polling.current?.start() };
+  const trackFollowup = (input: string, accepted: boolean) => {
+    if (!IS_MOBILE_HOST) return;
+    const previous = queryClient.getQueryData<Session>(["session", id]);
+    if (!previous) return;
+    const events = queryClient.getQueryData<AgentEvent[]>(["events", id]) ?? [];
+    followup.current = { input, accepted, previous, afterSeq: events[events.length - 1]?.seq ?? 0 };
+    setCheckingFollowup(true);
+  };
+  return {
+    syncError, checkingCallId, checkingFollowup, beginMutation, finishMutation,
+    verifyDecision, trackFollowup, retry: () => polling.current?.start(),
+  };
 }
